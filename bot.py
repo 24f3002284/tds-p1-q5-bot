@@ -186,7 +186,8 @@ async def run_python_tool(code: str) -> dict:
 # Gemini agent loop
 # --------------------------------------------------------------------------
 
-async def call_gemini(client: httpx.AsyncClient, contents: list, force_answer: bool) -> dict:
+async def call_gemini(client: httpx.AsyncClient, contents: list, force_answer: bool,
+                       deadline: float | None = None) -> dict:
     system_text = SYSTEM_PROMPT + (FORCE_ANSWER_SUFFIX if force_answer else "")
     payload = {
         "systemInstruction": {"parts": [{"text": system_text}]},
@@ -195,14 +196,25 @@ async def call_gemini(client: httpx.AsyncClient, contents: list, force_answer: b
     if not force_answer:
         payload["tools"] = [{"functionDeclarations": [RUN_PYTHON_DECLARATION]}]
 
-    resp = await client.post(
-        GEMINI_API,
-        params={"key": GEMINI_API_KEY},
-        json=payload,
-        timeout=60,
-    )
-    resp.raise_for_status()
-    return resp.json()
+    attempt = 0
+    while True:
+        resp = await client.post(
+            GEMINI_API,
+            params={"key": GEMINI_API_KEY},
+            json=payload,
+            timeout=60,
+        )
+        if resp.status_code == 429 or resp.status_code >= 500:
+            attempt += 1
+            # respect Retry-After if Gemini sends one, else exponential backoff
+            retry_after = resp.headers.get("retry-after")
+            wait = float(retry_after) if retry_after else min(2 ** attempt, 20)
+            if deadline is not None and time.time() + wait >= deadline:
+                resp.raise_for_status()  # give up — let caller fall back to forced answer
+            await asyncio.sleep(wait)
+            continue
+        resp.raise_for_status()
+        return resp.json()
 
 
 async def agent_answer(chat_id: int, user_text: str) -> dict:
@@ -216,7 +228,7 @@ async def agent_answer(chat_id: int, user_text: str) -> dict:
         try:
             while True:
                 force = time.time() >= deadline
-                data = await call_gemini(client, contents, force_answer=force)
+                data = await call_gemini(client, contents, force_answer=force, deadline=deadline)
                 candidate = data["candidates"][0]
                 parts = candidate["content"]["parts"]
 
